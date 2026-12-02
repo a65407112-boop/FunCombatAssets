@@ -1,0 +1,197 @@
+name: Publish MainModule to Roblox
+
+on:
+  workflow_dispatch:
+    inputs:
+      creator_type:
+        description: Roblox asset owner
+        required: true
+        type: choice
+        options:
+          - user
+          - group
+      creator_id:
+        description: Roblox user ID or group ID
+        required: true
+        type: string
+permissions: {}
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Upload the model and wait for its Asset ID
+        id: asset
+        env:
+          ROBLOX_API_KEY: ${{ secrets.ROBLOX_API_KEY }}
+          ROBLOX_MODEL_URL: ${{ secrets.ROBLOX_MODEL_URL }}
+          ROBLOX_CREATOR_TYPE: ${{ inputs.creator_type }}
+          ROBLOX_CREATOR_ID: ${{ inputs.creator_id }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import time
+          from urllib.error import HTTPError, URLError
+          from urllib.parse import urlsplit
+          from urllib.request import HTTPRedirectHandler, Request, build_opener
+          from uuid import uuid4
+
+          BASE_URL = "https://apis.roblox.com/assets/v1"
+          MAX_MODEL_BYTES = 20_000_000
+          MAX_RESPONSE_BYTES = 1_000_000
+
+
+          class UploadError(Exception):
+              pass
+
+
+          def https_url(value):
+              url = urlsplit(value)
+              return url.scheme == "https" and url.hostname and url.username is None
+
+
+          class HTTPSDownload(HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  if not https_url(newurl):
+                      raise UploadError("The model source redirected to an invalid URL.")
+                  return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+
+          def model_bytes():
+              source_url = os.environ.get("ROBLOX_MODEL_URL", "").strip()
+              if not source_url:
+                  raise UploadError("Set the ROBLOX_MODEL_URL Actions secret to your private download URL.")
+              try:
+                  if not https_url(source_url):
+                      raise UploadError("ROBLOX_MODEL_URL must be an HTTPS download URL.")
+                  downloader = build_opener(HTTPSDownload())
+                  with downloader.open(source_url, timeout=60) as response:
+                      data = response.read(MAX_MODEL_BYTES + 1)
+              except (ValueError, OSError):
+                  raise UploadError("Could not download the model using ROBLOX_MODEL_URL.") from None
+              if len(data) > MAX_MODEL_BYTES:
+                  raise UploadError("The model exceeds Roblox's 20 MB limit.")
+              if not data.startswith(b"<roblox!\x89\xff\r\n\x1a\n"):
+                  raise UploadError("The input must be a binary Roblox .rbxm file.")
+              return data
+
+
+          def multipart(metadata, model):
+              boundary = "roblox-" + uuid4().hex
+              prefix = (
+                  f"--{boundary}\r\n"
+                  'Content-Disposition: form-data; name="request"\r\n'
+                  "Content-Type: application/json\r\n\r\n"
+                  + json.dumps(metadata) + "\r\n"
+                  f"--{boundary}\r\n"
+                  'Content-Disposition: form-data; name="fileContent"; filename="MainModule.rbxm"\r\n'
+                  "Content-Type: model/x-rbxm\r\n\r\n"
+              ).encode("utf-8")
+              return boundary, prefix + model + f"\r\n--{boundary}--\r\n".encode()
+
+
+          def error_message(body, api_key):
+              try:
+                  payload = json.loads(body)
+              except ValueError:
+                  return ""
+              if not isinstance(payload, dict):
+                  return ""
+              message = payload.get("message", "")
+              errors = payload.get("errors")
+              if not message and isinstance(errors, list) and errors and isinstance(errors[0], dict):
+                  message = errors[0].get("message", "")
+              return " ".join(str(message).replace(api_key, "[redacted]").split())[:400]
+
+
+          def operation_from(response):
+              operation = json.loads(response.read(MAX_RESPONSE_BYTES))
+              if not isinstance(operation, dict):
+                  raise ValueError("Expected a Roblox Operation")
+              return operation
+
+
+          def run_upload():
+              api_key = os.environ.get("ROBLOX_API_KEY", "").strip()
+              if not api_key:
+                  raise UploadError("Set the ROBLOX_API_KEY Actions secret.")
+              creator = {"user": "userId", "group": "groupId"}.get(os.environ["ROBLOX_CREATOR_TYPE"])
+              creator_id = os.environ["ROBLOX_CREATOR_ID"].strip()
+              if not creator or not re.fullmatch(r"[1-9][0-9]{0,18}", creator_id):
+                  raise UploadError("Enter a Roblox user or group ID using digits.")
+
+              metadata = {
+                  "assetType": "Model",
+                  "displayName": "MainModule",
+                  "description": "Fun Combat MainModule",
+                  "creationContext": {"creator": {creator: creator_id}},
+              }
+              boundary, payload = multipart(metadata, model_bytes())
+              opener = build_opener(NoRedirect())
+              headers = {"x-api-key": api_key}
+              upload = Request(
+                  BASE_URL + "/assets",
+                  data=payload,
+                  headers={**headers, "Content-Type": f"multipart/form-data; boundary={boundary}"},
+                  method="POST",
+              )
+              try:
+                  with opener.open(upload, timeout=90) as response:
+                      operation = operation_from(response)
+              except HTTPError as error:
+                  message = error_message(error.read(MAX_RESPONSE_BYTES), api_key)
+                  raise UploadError(f"Roblox rejected the upload (HTTP {error.code}). {message}") from None
+              except (OSError, ValueError):
+                  raise UploadError("No upload confirmation from Roblox. Check Creator Hub before retrying.") from None
+
+              path = operation.get("path", "")
+              if not isinstance(path, str) or not re.fullmatch(r"operations/[A-Za-z0-9_-]+", path):
+                  raise UploadError("Roblox returned no valid Operation ID.")
+              print(f"Roblox upload operation: {path}", flush=True)
+
+              operation_request = Request(f"{BASE_URL}/{path}", headers=headers)
+              deadline = time.monotonic() + 300
+              while not operation.get("done") and time.monotonic() < deadline:
+                  time.sleep(5)
+                  try:
+                      with opener.open(operation_request, timeout=25) as response:
+                          operation = operation_from(response)
+                  except HTTPError as error:
+                      if error.code not in {429, 500, 502, 503, 504}:
+                          message = error_message(error.read(MAX_RESPONSE_BYTES), api_key)
+                          raise UploadError(f"Could not check {path} (HTTP {error.code}). {message}") from None
+                  except (URLError, TimeoutError, ValueError):
+                      continue
+
+              if not operation.get("done"):
+                  raise UploadError(f"{path} is still pending. Check its status before starting another upload.")
+              if operation.get("error"):
+                  message = error_message(json.dumps(operation["error"]), api_key)
+                  raise UploadError(f"Roblox could not create the model. {message}")
+
+              asset = operation.get("response")
+              asset_id = str(asset.get("assetId", "")) if isinstance(asset, dict) else ""
+              if not re.fullmatch(r"[1-9][0-9]*", asset_id):
+                  raise UploadError(f"{path} finished without a valid Asset ID.")
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                  output.write(f"asset_id={asset_id}\n")
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                  summary.write(f"## MainModule uploaded to Roblox\n\nAsset ID **{asset_id}**\n")
+                  summary.write(f"\n    require({asset_id})\n")
+              print(f"Roblox Asset ID: {asset_id}")
+
+
+          try:
+              run_upload()
+          except (UploadError, KeyError) as error:
+              sys.exit(f"Upload failed: {error}")
+          PY
